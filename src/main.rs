@@ -267,17 +267,6 @@ async fn main() {
         }
     };
 
-    // ---- admin endpoint: loopback only ----
-    if config.admin_port != 0 {
-        let admin_router = command_router.clone();
-        let admin_port = config.admin_port;
-        tokio::spawn(async move {
-            if let Err(e) = ocpp_proxy::admin::serve_admin(admin_port, admin_router).await {
-                error!(component = "main", port = admin_port, error = %e, "Admin endpoint failed");
-            }
-        });
-    }
-
     // ---- downstream server ----
     let session_config = Arc::new(SessionConfig {
         central_system_url,
@@ -294,6 +283,22 @@ async fn main() {
         call_tracker_max_age: CALL_TRACKER_MAX_AGE,
         charging: config.charging.clone(),
     });
+
+    // ---- admin endpoint: loopback only ----
+    if config.admin_port != 0 {
+        let admin_state = ocpp_proxy::admin::AdminState {
+            router: command_router.clone(),
+            session_config: session_config.clone(),
+            mqtt_tx: mqtt_tx.clone(),
+            direct_lock: Arc::new(Mutex::new(())),
+        };
+        let admin_port = config.admin_port;
+        tokio::spawn(async move {
+            if let Err(e) = ocpp_proxy::admin::serve_admin(admin_port, admin_state).await {
+                error!(component = "main", port = admin_port, error = %e, "Admin endpoint failed");
+            }
+        });
+    }
 
     let downstream_state = DownstreamState {
         connections: Arc::new(Mutex::new(HashMap::new())),
