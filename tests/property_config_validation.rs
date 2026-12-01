@@ -44,6 +44,7 @@ fn valid_config_with_files(
         buffers: BufferConfig::default(),
         state_file: String::new(),
         charging: ChargingConfig::default(),
+        trace: ocpp_proxy::config::TraceConfig::default(),
     }
 }
 
@@ -325,6 +326,7 @@ proptest! {
             buffers: BufferConfig::default(),
             state_file: String::new(),
             charging: ChargingConfig::default(),
+            trace: ocpp_proxy::config::TraceConfig::default(),
         };
 
         let errors = config.validate();
@@ -418,6 +420,7 @@ proptest! {
             buffers: BufferConfig::default(),
             state_file: String::new(),
             charging: ChargingConfig::default(),
+            trace: ocpp_proxy::config::TraceConfig::default(),
         };
 
         prop_assume!(listen_port != health_port);

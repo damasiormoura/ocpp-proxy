@@ -51,6 +51,7 @@ fn make_downstream_state() -> DownstreamState {
             max_reconnect_window: Duration::from_millis(100),
             call_tracker_max_age: Duration::from_secs(300),
             charging: ChargingConfig::default(),
+            trace: ocpp_proxy::trace::MessageTrace::disabled(),
         }),
         mqtt_tx,
         shutdown: CancellationToken::new(),

@@ -268,6 +268,40 @@ async fn main() {
     };
 
     // ---- downstream server ----
+    // ---- full OCPP message trace ----
+    let message_trace = if config.trace.dir.trim().is_empty() {
+        info!(
+            component = "main",
+            "OCPP message trace disabled (trace.dir is empty)"
+        );
+        ocpp_proxy::trace::MessageTrace::disabled()
+    } else {
+        match ocpp_proxy::trace::MessageTrace::start(
+            std::path::PathBuf::from(&config.trace.dir),
+            config.trace.retention_days,
+        ) {
+            Ok(t) => {
+                info!(
+                    component = "main",
+                    dir = %config.trace.dir,
+                    retention_days = config.trace.retention_days,
+                    "OCPP message trace enabled"
+                );
+                t
+            }
+            Err(e) => {
+                // Not fatal: losing the trace must not stop the charger.
+                error!(
+                    component = "main",
+                    dir = %config.trace.dir,
+                    error = %e,
+                    "COULD NOT START THE OCPP MESSAGE TRACE — frames will not be recorded"
+                );
+                ocpp_proxy::trace::MessageTrace::disabled()
+            }
+        }
+    };
+
     let session_config = Arc::new(SessionConfig {
         central_system_url,
         upstream_bind_address: config.upstream_bind_address,
@@ -282,6 +316,7 @@ async fn main() {
         max_reconnect_window: UPSTREAM_RECONNECT_WINDOW,
         call_tracker_max_age: CALL_TRACKER_MAX_AGE,
         charging: config.charging.clone(),
+        trace: message_trace,
     });
 
     // ---- admin endpoint: loopback only ----

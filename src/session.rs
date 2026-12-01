@@ -37,6 +37,7 @@ use crate::models::{
     ConnectionId, ConnectionState, Direction, ExponentialBackoff, OcppFrame, OcppMessageType,
 };
 use crate::state::ConnectionStateManager;
+use crate::trace::{Destination, MessageTrace, Origin};
 use crate::upstream::{build_upstream_url, connect_upstream};
 
 /// WebSocket close code 1000 — normal closure.
@@ -73,7 +74,25 @@ pub struct SessionConfig {
     /// shape are read here; whether commands arrive at all is decided by the
     /// MQTT publisher, which subscribes only when `charging.enabled` is set.
     pub charging: ChargingConfig,
+    /// Full message trace; every frame in and out is recorded here.
+    pub trace: crate::trace::MessageTrace,
 }
+
+/// Central System Calls that change or control the charger rather than
+/// operate a charge. Each one is logged at `WARN` with its content, and Home
+/// Assistant alerts on them: on 01/12/2026 the charger's Central System URL
+/// was changed by nobody knows whom, and it silently stopped using the proxy.
+pub const WATCHED_CENTRAL_SYSTEM_CALLS: &[&str] = &[
+    "ChangeConfiguration",
+    "DataTransfer",
+    "Reset",
+    "UpdateFirmware",
+    "ChangeAvailability",
+    "ClearCache",
+    "SendLocalList",
+    "GetDiagnostics",
+    "UnlockConnector",
+];
 
 /// Sends OCPP frames to the charger through the downstream writer task.
 struct ChargerSink {
@@ -458,7 +477,17 @@ async fn forward_loop(
             incoming = ws_stream.next() => {
                 match incoming {
                     Some(Ok(AxumMessage::Text(text))) => {
-                        match OcppFrame::parse(&text) {
+                        let parsed = OcppFrame::parse(&text);
+                        let to_proxy = matches!(&parsed, Ok(f)
+                            if !matches!(f.message_type, OcppMessageType::Call { .. })
+                                && local.is_ours(&f.unique_id));
+                        config.trace.record(
+                            charge_point_id,
+                            Origin::Charger,
+                            if to_proxy { Destination::Proxy } else { Destination::CentralSystem },
+                            &text,
+                        );
+                        match parsed {
                             Ok(frame) => {
                                 if let OcppMessageType::Call { action } = &frame.message_type {
                                     if let Some(wh) = command::energy_register_wh(action, &frame.raw) {
@@ -472,7 +501,7 @@ async fn forward_loop(
                                     if let Some(in_flight) = local.take_response(&frame.unique_id) {
                                         complete_local_call(charge_point_id, mqtt_tx, in_flight, &frame);
                                         if send_local_calls(
-                                            charge_point_id, forwarder, local, &config.charging,
+                                            charge_point_id, forwarder, local, &config.charging, &config.trace,
                                             charger_tx, mqtt_tx,
                                         )
                                         .await
@@ -494,7 +523,7 @@ async fn forward_loop(
                                         if !local.is_empty()
                                             && send_local_calls(
                                                 charge_point_id, forwarder, local,
-                                                &config.charging, charger_tx, mqtt_tx,
+                                                &config.charging, &config.trace, charger_tx, mqtt_tx,
                                             )
                                             .await
                                             .is_err()
@@ -571,7 +600,34 @@ async fn forward_loop(
                 match incoming {
                     Some(Ok(TungMessage::Text(text))) => {
                         let mut sink = ChargerSink { tx: charger_tx.clone() };
-                        match OcppFrame::parse(&text) {
+                        let parsed = OcppFrame::parse(&text);
+                        let to_proxy = matches!(&parsed, Ok(f)
+                            if !matches!(f.message_type, OcppMessageType::Call { .. })
+                                && central_call
+                                    .as_ref()
+                                    .is_some_and(|c| c.prepared.unique_id == f.unique_id));
+                        config.trace.record(
+                            charge_point_id,
+                            Origin::CentralSystem,
+                            if to_proxy { Destination::Proxy } else { Destination::Charger },
+                            &text,
+                        );
+                        if let Ok(OcppFrame {
+                            message_type: OcppMessageType::Call { action },
+                            ..
+                        }) = &parsed
+                        {
+                            if WATCHED_CENTRAL_SYSTEM_CALLS.contains(&action.as_str()) {
+                                warn!(
+                                    component = "session",
+                                    charge_point_id = %charge_point_id,
+                                    action = %action,
+                                    frame = %text,
+                                    "Central System sent a configuration or control command to the charger"
+                                );
+                            }
+                        }
+                        match parsed {
                             Ok(frame) => {
                                 // The Central System answering a Call the proxy made
                                 // in the charger's name: the charger never asked, and
@@ -656,7 +712,7 @@ async fn forward_loop(
                         if request.command.is_central_system_call() {
                             match send_central_call(
                                 charge_point_id, request, central_call, *last_register_wh,
-                                up_sink, mqtt_tx,
+                                up_sink, mqtt_tx, &config.trace,
                             )
                             .await
                             {
@@ -680,7 +736,7 @@ async fn forward_loop(
                             );
                         }
                         if send_local_calls(
-                            charge_point_id, forwarder, local, &config.charging, charger_tx, mqtt_tx,
+                            charge_point_id, forwarder, local, &config.charging, &config.trace, charger_tx, mqtt_tx,
                         )
                         .await
                         .is_err()
@@ -741,7 +797,7 @@ async fn forward_loop(
                     );
                 }
                 if send_local_calls(
-                    charge_point_id, forwarder, local, &config.charging, charger_tx, mqtt_tx,
+                    charge_point_id, forwarder, local, &config.charging, &config.trace, charger_tx, mqtt_tx,
                 )
                 .await
                 .is_err()
@@ -810,6 +866,7 @@ async fn send_local_calls(
     forwarder: &MessageForwarder,
     local: &mut LocalCallQueue,
     charging: &ChargingConfig,
+    trace: &MessageTrace,
     charger_tx: &mpsc::Sender<AxumMessage>,
     mqtt_tx: &mpsc::Sender<MqttEvent>,
 ) -> Result<(), ()> {
@@ -856,6 +913,12 @@ async fn send_local_calls(
                 let mut sink = ChargerSink {
                     tx: charger_tx.clone(),
                 };
+                trace.record(
+                    charge_point_id,
+                    Origin::Proxy,
+                    Destination::Charger,
+                    &prepared.raw,
+                );
                 if sink.send_raw(&prepared.raw).await.is_err() {
                     emit_command_result(
                         mqtt_tx,
@@ -942,6 +1005,7 @@ async fn send_central_call(
     last_register_wh: Option<i64>,
     up_sink: &mut SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, TungMessage>,
     mqtt_tx: &mpsc::Sender<MqttEvent>,
+    trace: &MessageTrace,
 ) -> Result<(), ()> {
     let refuse = |request: &CommandRequest, status: CommandStatus, detail: String| {
         warn!(
@@ -1002,6 +1066,12 @@ async fn send_central_call(
         action = prepared.action,
         frame = %prepared.raw,
         "Sending proxy-originated Call to the Central System"
+    );
+    trace.record(
+        charge_point_id,
+        Origin::Proxy,
+        Destination::CentralSystem,
+        &prepared.raw,
     );
     if let Err(e) = up_sink
         .send(TungMessage::Text(prepared.raw.clone().into()))

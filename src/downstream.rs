@@ -389,6 +389,7 @@ mod tests {
             max_reconnect_window: Duration::from_millis(100),
             call_tracker_max_age: Duration::from_secs(300),
             charging: crate::config::ChargingConfig::default(),
+            trace: crate::trace::MessageTrace::disabled(),
         }
     }
 

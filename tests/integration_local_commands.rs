@@ -154,6 +154,7 @@ impl ProxyUnderTest {
             max_reconnect_window: Duration::from_secs(2),
             call_tracker_max_age: Duration::from_secs(300),
             charging,
+            trace: ocpp_proxy::trace::MessageTrace::disabled(),
         });
 
         let downstream_state = DownstreamState {
@@ -858,6 +859,7 @@ fn direct_session_config(central_system_url: url::Url) -> Arc<SessionConfig> {
         max_reconnect_window: Duration::from_secs(2),
         call_tracker_max_age: Duration::from_secs(300),
         charging: enabled(20.0),
+        trace: ocpp_proxy::trace::MessageTrace::disabled(),
     })
 }
 

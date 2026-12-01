@@ -40,6 +40,7 @@ use crate::config::ChargingConfig;
 use crate::forwarder::MqttEvent;
 use crate::models::{Direction, OcppFrame, OcppMessageType};
 use crate::session::SessionConfig;
+use crate::trace::{Destination, Origin};
 use crate::upstream::{build_upstream_url, connect_upstream};
 
 /// How long a direct Call waits for the Central System's answer.
@@ -176,6 +177,12 @@ async fn direct_central_call(
         frame = %prepared.raw,
         "Sending proxy-originated Call to the Central System (direct)"
     );
+    cfg.trace.record(
+        charge_point_id,
+        Origin::Proxy,
+        Destination::CentralSystem,
+        &prepared.raw,
+    );
     if let Err(e) = sink
         .send(TungMessage::Text(prepared.raw.clone().into()))
         .await
@@ -194,25 +201,33 @@ async fn direct_central_call(
     let answer = tokio::time::timeout(DIRECT_CALL_TIMEOUT, async {
         while let Some(msg) = stream.next().await {
             match msg {
-                Ok(TungMessage::Text(text)) => match OcppFrame::parse(&text) {
-                    Ok(frame)
-                        if frame.unique_id == prepared.unique_id
-                            && !matches!(frame.message_type, OcppMessageType::Call { .. }) =>
-                    {
-                        return Some(frame);
+                Ok(TungMessage::Text(text)) => {
+                    cfg.trace.record(
+                        charge_point_id,
+                        Origin::CentralSystem,
+                        Destination::Proxy,
+                        &text,
+                    );
+                    match OcppFrame::parse(&text) {
+                        Ok(frame)
+                            if frame.unique_id == prepared.unique_id
+                                && !matches!(frame.message_type, OcppMessageType::Call { .. }) =>
+                        {
+                            return Some(frame);
+                        }
+                        _ => {
+                            // Anything else is the Central System talking to a
+                            // charger that is not here; it will ask again when
+                            // the real one connects.
+                            info!(
+                                component = "admin",
+                                charge_point_id = %charge_point_id,
+                                frame = %text,
+                                "Ignoring Central System frame on the direct connection"
+                            );
+                        }
                     }
-                    _ => {
-                        // Anything else is the Central System talking to a
-                        // charger that is not here; it will ask again when
-                        // the real one connects.
-                        info!(
-                            component = "admin",
-                            charge_point_id = %charge_point_id,
-                            frame = %text,
-                            "Ignoring Central System frame on the direct connection"
-                        );
-                    }
-                },
+                }
                 Ok(TungMessage::Ping(data)) => {
                     let _ = sink.send(TungMessage::Pong(data)).await;
                 }

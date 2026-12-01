@@ -136,6 +136,7 @@ impl ProxyUnderTest {
             max_reconnect_window: Duration::from_secs(2),
             call_tracker_max_age: Duration::from_secs(300),
             charging: ChargingConfig::default(),
+            trace: ocpp_proxy::trace::MessageTrace::disabled(),
         });
 
         let downstream_state = DownstreamState {
@@ -558,6 +559,7 @@ async fn all_mqtt_senders_are_released_on_shutdown() {
         max_reconnect_window: Duration::from_secs(2),
         call_tracker_max_age: Duration::from_secs(300),
         charging: ChargingConfig::default(),
+        trace: ocpp_proxy::trace::MessageTrace::disabled(),
     });
 
     let downstream_state = DownstreamState {
