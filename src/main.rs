@@ -267,6 +267,17 @@ async fn main() {
         }
     };
 
+    // ---- admin endpoint: loopback only ----
+    if config.admin_port != 0 {
+        let admin_router = command_router.clone();
+        let admin_port = config.admin_port;
+        tokio::spawn(async move {
+            if let Err(e) = ocpp_proxy::admin::serve_admin(admin_port, admin_router).await {
+                error!(component = "main", port = admin_port, error = %e, "Admin endpoint failed");
+            }
+        });
+    }
+
     // ---- downstream server ----
     let session_config = Arc::new(SessionConfig {
         central_system_url,

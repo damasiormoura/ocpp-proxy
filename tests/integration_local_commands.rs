@@ -723,3 +723,124 @@ async fn charge_point_max_profile_is_sent_on_connector_zero_when_configured() {
 
     proxy.shutdown.cancel();
 }
+
+fn stop_orphan(id: &str, source: CommandSource, meter_stop_wh: Option<i64>) -> CommandRequest {
+    CommandRequest::new(
+        id,
+        ProxyCommand::StopOrphanTransaction {
+            transaction_id: 1795888561,
+            meter_stop_wh,
+            reason: None,
+            id_tag: None,
+        },
+        source,
+    )
+}
+
+#[tokio::test]
+async fn stop_orphan_transaction_goes_to_the_central_system_with_the_last_meter_reading() {
+    let cs = MockCentralSystem::start().await;
+    let mut proxy = ProxyUnderTest::start(cs.url(), enabled(20.0)).await;
+    let mut charger = charger_with_upstream(&cs, &proxy).await;
+
+    // The charger reports its register, as after TriggerMessage MeterValues.
+    charger
+        .send(TungMessage::Text(
+            r#"[2,"mv1","MeterValues",{"connectorId":1,"meterValue":[{"timestamp":"2026-12-01T17:40:00Z","sampledValue":[{"value":"8741.714","measurand":"Energy.Active.Import.Register","unit":"kWh"}]}]}]"#.into(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        eventually(Duration::from_secs(5), || async {
+            cs.received().await.iter().any(|f| f.contains("\"mv1\""))
+        })
+        .await
+    );
+    let before = cs.received().await.len();
+
+    proxy
+        .router
+        .dispatch(
+            CHARGE_POINT_ID,
+            stop_orphan("stop-1", CommandSource::Admin, None),
+        )
+        .unwrap();
+
+    assert!(
+        eventually(Duration::from_secs(5), || async {
+            cs.received().await.len() > before
+        })
+        .await,
+        "the Central System never received the stop"
+    );
+    let sent = cs.received().await[before].clone();
+    let frame: Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(frame[0], 2);
+    assert_eq!(frame[2], "StopTransaction");
+    assert_eq!(frame[3]["transactionId"], 1795888561);
+    assert_eq!(frame[3]["meterStop"], 8741714);
+    let unique_id = frame[1].as_str().unwrap().to_string();
+
+    // Mobi.e answers; the charger must not see it.
+    cs.send(&format!(
+        r#"[3,"{}",{{"idTagInfo":{{"status":"Accepted"}}}}]"#,
+        unique_id
+    ))
+    .await;
+    let result = proxy.next_result().await;
+    assert_eq!(result.id, "stop-1");
+    assert_eq!(result.status, CommandStatus::Accepted);
+    assert_eq!(result.action.as_deref(), Some("StopTransaction"));
+
+    // Nothing reached the charger: a Central System Call sent now arrives
+    // first, proving no stray answer is queued ahead of it.
+    cs.send(r#"[2,"cs-1","GetConfiguration",{}]"#).await;
+    let next = charger_receives(&mut charger).await;
+    assert!(next.contains("\"cs-1\""), "charger got {next}");
+
+    proxy.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn stop_orphan_transaction_from_mqtt_is_refused() {
+    let cs = MockCentralSystem::start().await;
+    let mut proxy = ProxyUnderTest::start(cs.url(), enabled(20.0)).await;
+    let _charger = charger_with_upstream(&cs, &proxy).await;
+    let before = cs.received().await.len();
+
+    proxy
+        .router
+        .dispatch(
+            CHARGE_POINT_ID,
+            stop_orphan("stop-mqtt", CommandSource::Mqtt, Some(1)),
+        )
+        .unwrap();
+
+    let result = proxy.next_result().await;
+    assert_eq!(result.status, CommandStatus::Rejected);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(cs.received().await.len(), before, "nothing may go upstream");
+    proxy.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn stop_orphan_transaction_without_a_meter_reading_is_refused() {
+    let cs = MockCentralSystem::start().await;
+    let mut proxy = ProxyUnderTest::start(cs.url(), enabled(20.0)).await;
+    let _charger = charger_with_upstream(&cs, &proxy).await;
+    let before = cs.received().await.len();
+
+    proxy
+        .router
+        .dispatch(
+            CHARGE_POINT_ID,
+            stop_orphan("stop-blind", CommandSource::Admin, None),
+        )
+        .unwrap();
+
+    let result = proxy.next_result().await;
+    assert_eq!(result.status, CommandStatus::Invalid);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(cs.received().await.len(), before, "nothing may go upstream");
+    proxy.shutdown.cancel();
+}
