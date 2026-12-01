@@ -157,6 +157,11 @@ pub async fn run_session(
     let mut local_calls =
         LocalCallQueue::new(config.charging.command_timeout(), COMMAND_CHANNEL_CAPACITY);
     let mut commands_open = true;
+    // A proxy Call to the Central System awaiting its answer (see
+    // `ProxyCommand::StopOrphanTransaction`), and the charger's latest energy
+    // register, which such a Call reports as its meter reading.
+    let mut central_call: Option<InFlight> = None;
+    let mut last_register_wh: Option<i64> = None;
 
     'session: loop {
         // ---- connect (or reconnect) upstream ----
@@ -301,6 +306,8 @@ pub async fn run_session(
             &mut command_rx,
             &mut commands_open,
             &mut local_calls,
+            &mut central_call,
+            &mut last_register_wh,
         )
         .await;
 
@@ -430,6 +437,8 @@ async fn forward_loop(
     command_rx: &mut mpsc::Receiver<CommandRequest>,
     commands_open: &mut bool,
     local: &mut LocalCallQueue,
+    central_call: &mut Option<InFlight>,
+    last_register_wh: &mut Option<i64>,
 ) -> LoopOutcome {
     // Housekeeping the previous implementation declared but never ran: without
     // it the buffers ignore their age limit and the call tracker grows without
@@ -451,6 +460,11 @@ async fn forward_loop(
                     Some(Ok(AxumMessage::Text(text))) => {
                         match OcppFrame::parse(&text) {
                             Ok(frame) => {
+                                if let OcppMessageType::Call { action } = &frame.message_type {
+                                    if let Some(wh) = command::energy_register_wh(action, &frame.raw) {
+                                        *last_register_wh = Some(wh);
+                                    }
+                                }
                                 // The charger answering a question the proxy asked.
                                 // Consumed here: the Central System never asked it,
                                 // and must not see a reply to it.
@@ -559,6 +573,19 @@ async fn forward_loop(
                         let mut sink = ChargerSink { tx: charger_tx.clone() };
                         match OcppFrame::parse(&text) {
                             Ok(frame) => {
+                                // The Central System answering a Call the proxy made
+                                // in the charger's name: the charger never asked, and
+                                // must not see the reply.
+                                if !matches!(frame.message_type, OcppMessageType::Call { .. })
+                                    && central_call
+                                        .as_ref()
+                                        .is_some_and(|c| c.prepared.unique_id == frame.unique_id)
+                                {
+                                    if let Some(in_flight) = central_call.take() {
+                                        complete_central_call(charge_point_id, mqtt_tx, in_flight, frame);
+                                    }
+                                    continue;
+                                }
                                 match forwarder.forward_downstream(frame, &mut sink).await {
                                     Ok(()) => {
                                         state.lock().await
@@ -626,6 +653,17 @@ async fn forward_loop(
                             source = ?request.source,
                             "Proxy command received"
                         );
+                        if request.command.is_central_system_call() {
+                            match send_central_call(
+                                charge_point_id, request, central_call, *last_register_wh,
+                                up_sink, mqtt_tx,
+                            )
+                            .await
+                            {
+                                Ok(()) => continue,
+                                Err(()) => return LoopOutcome::UpstreamLost,
+                            }
+                        }
                         for displaced in local.push(request) {
                             let (status, detail) = if displaced.command.is_limit_command() {
                                 (
@@ -713,6 +751,31 @@ async fn forward_loop(
             }
 
             _ = housekeeping.tick() => {
+                if central_call
+                    .as_ref()
+                    .is_some_and(|c| c.sent_at.elapsed() >= config.charging.command_timeout())
+                {
+                    if let Some(in_flight) = central_call.take() {
+                        warn!(
+                            component = "session",
+                            charge_point_id = %charge_point_id,
+                            command_id = %in_flight.request.id,
+                            unique_id = %in_flight.prepared.unique_id,
+                            action = in_flight.prepared.action,
+                            "Central System did not answer the proxy's Call within the timeout"
+                        );
+                        emit_command_result(
+                            mqtt_tx,
+                            charge_point_id,
+                            CommandResult::for_in_flight(
+                                &in_flight,
+                                CommandStatus::Timeout,
+                                None,
+                                Some("no answer from the Central System".to_string()),
+                            ),
+                        );
+                    }
+                }
                 let expired = forwarder.evict_expired_messages();
                 let stale_calls = forwarder.cleanup_expired_calls();
                 if expired > 0 || stale_calls > 0 {
@@ -867,6 +930,157 @@ fn emit_command_result(
             "Could not queue a command result for MQTT; the caller will not hear back"
         );
     }
+}
+
+/// Send a proxy-originated Call to the Central System. `Err` means the
+/// upstream socket failed; the command is reported and not retried, because
+/// a billing message must never be sent twice by accident.
+async fn send_central_call(
+    charge_point_id: &str,
+    mut request: CommandRequest,
+    central_call: &mut Option<InFlight>,
+    last_register_wh: Option<i64>,
+    up_sink: &mut SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, TungMessage>,
+    mqtt_tx: &mpsc::Sender<MqttEvent>,
+) -> Result<(), ()> {
+    let refuse = |request: &CommandRequest, status: CommandStatus, detail: String| {
+        warn!(
+            component = "session",
+            charge_point_id = %charge_point_id,
+            command_id = %request.id,
+            action = request.command.action(),
+            detail = %detail,
+            "Proxy Call to the Central System refused"
+        );
+        emit_command_result(
+            mqtt_tx,
+            charge_point_id,
+            CommandResult::for_request(request, status, Some(detail)),
+        );
+    };
+
+    if request.source != command::CommandSource::Admin {
+        refuse(
+            &request,
+            CommandStatus::Rejected,
+            "Calls to the Central System are accepted only from the admin endpoint".to_string(),
+        );
+        return Ok(());
+    }
+    if central_call.is_some() {
+        refuse(
+            &request,
+            CommandStatus::Rejected,
+            "another Call to the Central System is still awaiting its answer".to_string(),
+        );
+        return Ok(());
+    }
+    if let command::ProxyCommand::StopOrphanTransaction { meter_stop_wh, .. } = &mut request.command
+    {
+        if meter_stop_wh.is_none() {
+            *meter_stop_wh = last_register_wh;
+        }
+    }
+
+    let now = chrono::Utc::now();
+    let unique_id = format!("proxy-cs-{}", now.timestamp_millis());
+    // The charging config only shapes charger Calls; this one ignores it.
+    let prepared = match command::prepare_call(&ChargingConfig::default(), &request, unique_id, now)
+    {
+        Ok(p) => p,
+        Err(detail) => {
+            refuse(&request, CommandStatus::Invalid, detail);
+            return Ok(());
+        }
+    };
+
+    info!(
+        component = "session",
+        charge_point_id = %charge_point_id,
+        command_id = %request.id,
+        unique_id = %prepared.unique_id,
+        action = prepared.action,
+        frame = %prepared.raw,
+        "Sending proxy-originated Call to the Central System"
+    );
+    if let Err(e) = up_sink
+        .send(TungMessage::Text(prepared.raw.clone().into()))
+        .await
+    {
+        warn!(
+            component = "session",
+            charge_point_id = %charge_point_id,
+            command_id = %request.id,
+            error = %e,
+            "Could not send the proxy's Call to the Central System"
+        );
+        emit_command_result(
+            mqtt_tx,
+            charge_point_id,
+            CommandResult::for_request(
+                &request,
+                CommandStatus::Error,
+                Some(format!("upstream send failed: {}", e)),
+            ),
+        );
+        return Err(());
+    }
+
+    // Through the normal event path, so the snapshot closes the transaction
+    // and Home Assistant sees the stop like any other.
+    if let Ok(frame) = OcppFrame::parse(&prepared.raw) {
+        let _ = mqtt_tx.try_send(MqttEvent::MessageForwarded {
+            charge_point_id: charge_point_id.to_string(),
+            frame,
+            direction: Direction::ChargerToCentral,
+            action: prepared.action.to_string(),
+        });
+    }
+
+    *central_call = Some(InFlight {
+        request,
+        prepared,
+        sent_at: std::time::Instant::now(),
+    });
+    Ok(())
+}
+
+/// Report the Central System's answer to a proxy-originated Call.
+fn complete_central_call(
+    charge_point_id: &str,
+    mqtt_tx: &mpsc::Sender<MqttEvent>,
+    in_flight: InFlight,
+    frame: OcppFrame,
+) {
+    let (status, response, detail) = command::interpret_response(in_flight.prepared.action, &frame);
+    // A StopTransaction.conf carries no `status`; an idTagInfo inside it is
+    // about the card, not about whether the stop was taken.
+    let status = if frame.message_type == OcppMessageType::CallResult {
+        CommandStatus::Accepted
+    } else {
+        status
+    };
+    info!(
+        component = "session",
+        charge_point_id = %charge_point_id,
+        command_id = %in_flight.request.id,
+        unique_id = %in_flight.prepared.unique_id,
+        action = in_flight.prepared.action,
+        status = status.as_str(),
+        response = %frame.raw,
+        "Central System answered the proxy's Call"
+    );
+    let _ = mqtt_tx.try_send(MqttEvent::MessageForwarded {
+        charge_point_id: charge_point_id.to_string(),
+        frame,
+        direction: Direction::CentralToCharger,
+        action: in_flight.prepared.action.to_string(),
+    });
+    emit_command_result(
+        mqtt_tx,
+        charge_point_id,
+        CommandResult::for_in_flight(&in_flight, status, response, detail),
+    );
 }
 
 /// Drains the charger channel into the charger's WebSocket.

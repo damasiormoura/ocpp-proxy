@@ -723,3 +723,219 @@ async fn charge_point_max_profile_is_sent_on_connector_zero_when_configured() {
 
     proxy.shutdown.cancel();
 }
+
+fn stop_orphan(id: &str, source: CommandSource, meter_stop_wh: Option<i64>) -> CommandRequest {
+    CommandRequest::new(
+        id,
+        ProxyCommand::StopOrphanTransaction {
+            transaction_id: 1795888561,
+            meter_stop_wh,
+            reason: None,
+            id_tag: None,
+        },
+        source,
+    )
+}
+
+#[tokio::test]
+async fn stop_orphan_transaction_goes_to_the_central_system_with_the_last_meter_reading() {
+    let cs = MockCentralSystem::start().await;
+    let mut proxy = ProxyUnderTest::start(cs.url(), enabled(20.0)).await;
+    let mut charger = charger_with_upstream(&cs, &proxy).await;
+
+    // The charger reports its register, as after TriggerMessage MeterValues.
+    charger
+        .send(TungMessage::Text(
+            r#"[2,"mv1","MeterValues",{"connectorId":1,"meterValue":[{"timestamp":"2026-12-01T17:40:00Z","sampledValue":[{"value":"8741.714","measurand":"Energy.Active.Import.Register","unit":"kWh"}]}]}]"#.into(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        eventually(Duration::from_secs(5), || async {
+            cs.received().await.iter().any(|f| f.contains("\"mv1\""))
+        })
+        .await
+    );
+    let before = cs.received().await.len();
+
+    proxy
+        .router
+        .dispatch(
+            CHARGE_POINT_ID,
+            stop_orphan("stop-1", CommandSource::Admin, None),
+        )
+        .unwrap();
+
+    assert!(
+        eventually(Duration::from_secs(5), || async {
+            cs.received().await.len() > before
+        })
+        .await,
+        "the Central System never received the stop"
+    );
+    let sent = cs.received().await[before].clone();
+    let frame: Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(frame[0], 2);
+    assert_eq!(frame[2], "StopTransaction");
+    assert_eq!(frame[3]["transactionId"], 1795888561);
+    assert_eq!(frame[3]["meterStop"], 8741714);
+    let unique_id = frame[1].as_str().unwrap().to_string();
+
+    // Mobi.e answers; the charger must not see it.
+    cs.send(&format!(
+        r#"[3,"{}",{{"idTagInfo":{{"status":"Accepted"}}}}]"#,
+        unique_id
+    ))
+    .await;
+    let result = proxy.next_result().await;
+    assert_eq!(result.id, "stop-1");
+    assert_eq!(result.status, CommandStatus::Accepted);
+    assert_eq!(result.action.as_deref(), Some("StopTransaction"));
+
+    // Nothing reached the charger: a Central System Call sent now arrives
+    // first, proving no stray answer is queued ahead of it.
+    cs.send(r#"[2,"cs-1","GetConfiguration",{}]"#).await;
+    let next = charger_receives(&mut charger).await;
+    assert!(next.contains("\"cs-1\""), "charger got {next}");
+
+    proxy.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn stop_orphan_transaction_from_mqtt_is_refused() {
+    let cs = MockCentralSystem::start().await;
+    let mut proxy = ProxyUnderTest::start(cs.url(), enabled(20.0)).await;
+    let _charger = charger_with_upstream(&cs, &proxy).await;
+    let before = cs.received().await.len();
+
+    proxy
+        .router
+        .dispatch(
+            CHARGE_POINT_ID,
+            stop_orphan("stop-mqtt", CommandSource::Mqtt, Some(1)),
+        )
+        .unwrap();
+
+    let result = proxy.next_result().await;
+    assert_eq!(result.status, CommandStatus::Rejected);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(cs.received().await.len(), before, "nothing may go upstream");
+    proxy.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn stop_orphan_transaction_without_a_meter_reading_is_refused() {
+    let cs = MockCentralSystem::start().await;
+    let mut proxy = ProxyUnderTest::start(cs.url(), enabled(20.0)).await;
+    let _charger = charger_with_upstream(&cs, &proxy).await;
+    let before = cs.received().await.len();
+
+    proxy
+        .router
+        .dispatch(
+            CHARGE_POINT_ID,
+            stop_orphan("stop-blind", CommandSource::Admin, None),
+        )
+        .unwrap();
+
+    let result = proxy.next_result().await;
+    assert_eq!(result.status, CommandStatus::Invalid);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(cs.received().await.len(), before, "nothing may go upstream");
+    proxy.shutdown.cancel();
+}
+
+fn direct_session_config(central_system_url: url::Url) -> Arc<SessionConfig> {
+    Arc::new(SessionConfig {
+        central_system_url,
+        upstream_bind_address: None,
+        subprotocol: OCPP16_SUBPROTOCOL.to_string(),
+        message_buffer_size: 100,
+        max_buffer_duration: Duration::from_secs(30),
+        connect_timeout: Duration::from_secs(5),
+        initial_backoff: Duration::from_millis(50),
+        max_backoff: Duration::from_millis(200),
+        max_reconnect_window: Duration::from_secs(2),
+        call_tracker_max_age: Duration::from_secs(300),
+        charging: enabled(20.0),
+    })
+}
+
+async fn admin_post(
+    state: ocpp_proxy::admin::AdminState,
+    body: &str,
+) -> (axum::http::StatusCode, Value) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let response = ocpp_proxy::admin::admin_router(state)
+        .oneshot(
+            axum::http::Request::post(format!("/admin/chargers/{}/command", CHARGE_POINT_ID))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn stop_orphan_transaction_without_a_charger_uses_a_direct_connection() {
+    let cs = MockCentralSystem::start().await;
+    let (mqtt_tx, _mqtt_rx) = mpsc::channel(64);
+    let state = ocpp_proxy::admin::AdminState {
+        router: CommandRouter::new(),
+        session_config: direct_session_config(cs.url()),
+        mqtt_tx,
+        direct_lock: Arc::new(Mutex::new(())),
+    };
+
+    let call = tokio::spawn(admin_post(
+        state,
+        r#"{"command":"stop_orphan_transaction","transaction_id":1795888561,"meter_stop_wh":8741714}"#,
+    ));
+
+    assert!(
+        eventually(Duration::from_secs(5), || async {
+            !cs.received().await.is_empty()
+        })
+        .await,
+        "the Central System never received the stop"
+    );
+    let sent: Value = serde_json::from_str(&cs.received().await[0]).unwrap();
+    assert_eq!(sent[2], "StopTransaction");
+    assert_eq!(sent[3]["transactionId"], 1795888561);
+    assert_eq!(sent[3]["meterStop"], 8741714);
+    cs.send(&format!(
+        r#"[3,"{}",{{"idTagInfo":{{"status":"Accepted"}}}}]"#,
+        sent[1].as_str().unwrap()
+    ))
+    .await;
+
+    let (status, body) = call.await.unwrap();
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "accepted");
+    assert_eq!(body["central_system_response"][0], 3);
+}
+
+#[tokio::test]
+async fn direct_stop_without_a_meter_reading_is_refused_before_connecting() {
+    let cs = MockCentralSystem::start().await;
+    let (mqtt_tx, _mqtt_rx) = mpsc::channel(64);
+    let state = ocpp_proxy::admin::AdminState {
+        router: CommandRouter::new(),
+        session_config: direct_session_config(cs.url()),
+        mqtt_tx,
+        direct_lock: Arc::new(Mutex::new(())),
+    };
+    let (status, body) = admin_post(
+        state,
+        r#"{"command":"stop_orphan_transaction","transaction_id":1}"#,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(cs.received().await.is_empty());
+}

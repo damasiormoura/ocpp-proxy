@@ -28,6 +28,7 @@ fn valid_config_with_files(
         central_system_url: "wss://mobi-e.example.com/ocpp".to_string(),
         listen_port: 9000,
         health_port: 8080,
+        admin_port: 8081,
         mqtt: MqttConfig {
             host: "mqtt.example.com".to_string(),
             port: 8883,
@@ -308,6 +309,7 @@ proptest! {
             central_system_url: invalid_url,
             listen_port: 0,
             health_port: 0,
+            admin_port: 8081,
             mqtt: MqttConfig {
                 host: "localhost".to_string(),
                 port: 0,
@@ -400,6 +402,7 @@ proptest! {
             central_system_url: url,
             listen_port,
             health_port,
+            admin_port: 8081,
             mqtt: MqttConfig {
                 host: host.clone(),
                 port: mqtt_port,

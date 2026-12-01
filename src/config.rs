@@ -35,6 +35,10 @@ fn default_health_port() -> u16 {
     8080
 }
 
+fn default_admin_port() -> u16 {
+    8081
+}
+
 fn default_listen_address() -> IpAddr {
     IpAddr::from([0, 0, 0, 0])
 }
@@ -83,6 +87,9 @@ pub struct ProxyConfig {
     pub charge_point_id: Option<String>,
     #[serde(default = "default_health_port")]
     pub health_port: u16,
+    /// Loopback-only admin endpoint (see `crate::admin`); `0` disables it.
+    #[serde(default = "default_admin_port")]
+    pub admin_port: u16,
     pub mqtt: MqttConfig,
     #[serde(default)]
     pub logging: LogConfig,
@@ -656,6 +663,7 @@ mod tests {
             upstream_bind_address: None,
             charge_point_id: None,
             health_port: 8080,
+            admin_port: 8081,
             mqtt: MqttConfig {
                 host: "mqtt.example.com".to_string(),
                 port: 8883,
@@ -830,6 +838,7 @@ mod tests {
             upstream_bind_address: None,
             charge_point_id: None,
             health_port: 0,
+            admin_port: 8081,
             mqtt: MqttConfig {
                 host: "localhost".to_string(),
                 port: 0,

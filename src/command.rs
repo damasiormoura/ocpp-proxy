@@ -145,6 +145,29 @@ pub enum ProxyCommand {
         #[serde(default = "default_schedule_duration")]
         duration_s: u32,
     },
+    /// Close, at the Central System, a transaction the charger has forgotten.
+    ///
+    /// The one command that goes *upstream*: the proxy sends a
+    /// `StopTransaction.req` to the Central System in the charger's name. It
+    /// exists for one failure: the charger drops its link mid-session, comes
+    /// back `Available` with no memory of the transaction, and the Central
+    /// System keeps it open — holding the RFID card hostage — because the
+    /// only party that can close it never will. A `RemoteStopTransaction`
+    /// does not help: it goes to the charger, which does not know the id.
+    ///
+    /// Accepted only from the loopback admin endpoint, never from MQTT.
+    /// `meter_stop_wh` defaults to the last energy register the charger
+    /// reported in this session; with none known the command is refused, so
+    /// the bill is never built on a guess. Trigger `MeterValues` first.
+    StopOrphanTransaction {
+        transaction_id: i64,
+        #[serde(default)]
+        meter_stop_wh: Option<i64>,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        id_tag: Option<String>,
+    },
 }
 
 impl ProxyCommand {
@@ -157,7 +180,14 @@ impl ProxyCommand {
             ProxyCommand::ChangeConfiguration { .. } => "ChangeConfiguration",
             ProxyCommand::TriggerMessage { .. } => "TriggerMessage",
             ProxyCommand::GetCompositeSchedule { .. } => "GetCompositeSchedule",
+            ProxyCommand::StopOrphanTransaction { .. } => "StopTransaction",
         }
+    }
+
+    /// Whether this command is a Call to the Central System rather than to
+    /// the charger.
+    pub fn is_central_system_call(&self) -> bool {
+        matches!(self, ProxyCommand::StopOrphanTransaction { .. })
     }
 
     /// Set and clear both describe the desired limit; a newer one makes an
@@ -179,6 +209,8 @@ pub enum CommandSource {
     /// The proxy re-sending the last accepted limit after the charger
     /// reconnected.
     Reapply,
+    /// The loopback-only admin endpoint, for an operator on the host.
+    Admin,
 }
 
 /// A parsed, not yet executed command.
@@ -332,6 +364,71 @@ pub fn resolve_limit(config: &ChargingConfig, requested_a: f64) -> Result<Resolv
     })
 }
 
+/// `StopTransaction.req` reasons, per OCPP 1.6.
+pub const STOP_REASONS: &[&str] = &[
+    "EmergencyStop",
+    "EVDisconnected",
+    "HardReset",
+    "Local",
+    "Other",
+    "PowerLoss",
+    "Reboot",
+    "Remote",
+    "SoftReset",
+    "UnlockCommand",
+    "DeAuthorized",
+];
+
+/// The cumulative energy register a charger Call reports, in Wh: the last
+/// `Energy.Active.Import.Register` sample of a `MeterValues` (the default
+/// measurand when none is named), or the meter figure of a start or stop.
+pub fn energy_register_wh(action: &str, raw: &str) -> Option<i64> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let args = parsed.get(3)?;
+    match action {
+        "StartTransaction" => args.get("meterStart")?.as_i64(),
+        "StopTransaction" => args.get("meterStop")?.as_i64(),
+        "MeterValues" => {
+            let mut found = None;
+            for mv in args.get("meterValue")?.as_array()? {
+                for sv in mv
+                    .get("sampledValue")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let measurand = sv
+                        .get("measurand")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Energy.Active.Import.Register");
+                    if measurand != "Energy.Active.Import.Register" {
+                        continue;
+                    }
+                    // A per-phase figure is not the meter total.
+                    if sv.get("phase").is_some() {
+                        continue;
+                    }
+                    let Some(value) = sv
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .and_then(|v| v.trim().parse::<f64>().ok())
+                    else {
+                        continue;
+                    };
+                    let wh = match sv.get("unit").and_then(Value::as_str).unwrap_or("Wh") {
+                        "Wh" => value,
+                        "kWh" => value * 1000.0,
+                        _ => continue,
+                    };
+                    found = Some(wh.round() as i64);
+                }
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
 /// The messages `TriggerMessage` may ask for, per OCPP 1.6.
 const TRIGGERABLE_MESSAGES: [&str; 6] = [
     "BootNotification",
@@ -419,6 +516,45 @@ pub fn prepare_call(
             None,
             None,
         ),
+        ProxyCommand::StopOrphanTransaction {
+            transaction_id,
+            meter_stop_wh,
+            reason,
+            id_tag,
+        } => {
+            let Some(meter_stop) = meter_stop_wh else {
+                return Err(
+                    "meter_stop_wh is unknown: the charger has reported no energy \
+                     register in this session. Send TriggerMessage MeterValues first, or \
+                     give meter_stop_wh explicitly"
+                        .to_string(),
+                );
+            };
+            if *meter_stop < 0 {
+                return Err(format!(
+                    "meter_stop_wh must not be negative, got {}",
+                    meter_stop
+                ));
+            }
+            let reason = reason.as_deref().unwrap_or("Other");
+            if !STOP_REASONS.contains(&reason) {
+                return Err(format!(
+                    "reason must be one of {}, got {:?}",
+                    STOP_REASONS.join(", "),
+                    reason
+                ));
+            }
+            let mut payload = json!({
+                "transactionId": transaction_id,
+                "meterStop": meter_stop,
+                "timestamp": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+                "reason": reason,
+            });
+            if let Some(tag) = id_tag {
+                payload["idTag"] = json!(tag);
+            }
+            (payload, None, None)
+        }
     };
 
     let action = request.command.action();
@@ -1595,5 +1731,82 @@ mod tests {
         assert!(router.is_connected("CP-1"));
         assert!(router.deregister("CP-1", 2));
         assert!(!router.is_connected("CP-1"));
+    }
+
+    #[test]
+    fn stop_orphan_transaction_builds_a_stop_for_the_central_system() {
+        let req = request(ProxyCommand::StopOrphanTransaction {
+            transaction_id: 1795888561,
+            meter_stop_wh: Some(8741714),
+            reason: None,
+            id_tag: Some("7264b25e".to_string()),
+        });
+        assert!(req.command.is_central_system_call());
+        let call = prepare_call(&config(), &req, "u1".to_string(), fixed_now()).unwrap();
+        assert_eq!(call.action, "StopTransaction");
+        let v: Value = serde_json::from_str(&call.raw).unwrap();
+        assert_eq!(v[2], "StopTransaction");
+        assert_eq!(v[3]["transactionId"], 1795888561);
+        assert_eq!(v[3]["meterStop"], 8741714);
+        assert_eq!(v[3]["reason"], "Other");
+        assert_eq!(v[3]["idTag"], "7264b25e");
+        assert!(v[3]["timestamp"].is_string());
+    }
+
+    #[test]
+    fn stop_orphan_transaction_refuses_without_a_meter_reading() {
+        let req = request(ProxyCommand::StopOrphanTransaction {
+            transaction_id: 1,
+            meter_stop_wh: None,
+            reason: None,
+            id_tag: None,
+        });
+        let err = prepare_call(&config(), &req, "u1".to_string(), fixed_now()).unwrap_err();
+        assert!(err.contains("MeterValues"), "{}", err);
+    }
+
+    #[test]
+    fn stop_orphan_transaction_rejects_an_unknown_reason() {
+        let req = request(ProxyCommand::StopOrphanTransaction {
+            transaction_id: 1,
+            meter_stop_wh: Some(10),
+            reason: Some("Because".to_string()),
+            id_tag: None,
+        });
+        assert!(prepare_call(&config(), &req, "u1".to_string(), fixed_now()).is_err());
+    }
+
+    #[test]
+    fn stop_orphan_transaction_parses_from_json() {
+        let cmd: ProxyCommand =
+            serde_json::from_str(r#"{"command":"stop_orphan_transaction","transaction_id":42}"#)
+                .unwrap();
+        assert_eq!(
+            cmd,
+            ProxyCommand::StopOrphanTransaction {
+                transaction_id: 42,
+                meter_stop_wh: None,
+                reason: None,
+                id_tag: None,
+            }
+        );
+    }
+
+    #[test]
+    fn energy_register_reads_meter_values_in_wh_and_kwh() {
+        let wh = r#"[2,"1","MeterValues",{"connectorId":1,"meterValue":[{"timestamp":"t","sampledValue":[{"value":"230.1","measurand":"Voltage","unit":"V"},{"value":"8741714","measurand":"Energy.Active.Import.Register","unit":"Wh"}]}]}]"#;
+        assert_eq!(energy_register_wh("MeterValues", wh), Some(8741714));
+        let kwh = r#"[2,"1","MeterValues",{"connectorId":1,"meterValue":[{"timestamp":"t","sampledValue":[{"value":"8741.714","unit":"kWh"}]}]}]"#;
+        assert_eq!(energy_register_wh("MeterValues", kwh), Some(8741714));
+        let phase = r#"[2,"1","MeterValues",{"connectorId":1,"meterValue":[{"timestamp":"t","sampledValue":[{"value":"5","measurand":"Energy.Active.Import.Register","phase":"L1"}]}]}]"#;
+        assert_eq!(energy_register_wh("MeterValues", phase), None);
+        let none = r#"[2,"1","MeterValues",{"connectorId":1,"meterValue":[{"timestamp":"t","sampledValue":[{"value":"7","measurand":"Power.Active.Import","unit":"W"}]}]}]"#;
+        assert_eq!(energy_register_wh("MeterValues", none), None);
+        let start = r#"[2,"1","StartTransaction",{"connectorId":1,"idTag":"x","meterStart":100,"timestamp":"t"}]"#;
+        assert_eq!(energy_register_wh("StartTransaction", start), Some(100));
+        assert_eq!(
+            energy_register_wh("Heartbeat", r#"[2,"1","Heartbeat",{}]"#),
+            None
+        );
     }
 }
