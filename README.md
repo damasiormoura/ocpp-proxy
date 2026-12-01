@@ -249,6 +249,45 @@ keeping the old figure.
 The Home Assistant package in [`deploy/homeassistant/`](deploy/homeassistant/README.md)
 wires all of this up as a slider, a status sensor and buttons.
 
+## Message trace
+
+Every OCPP frame that crosses the proxy — from the charger, from the Central
+System, and those the proxy originates itself — is appended verbatim to
+`/var/lib/ocpp-proxy/trace/ocpp-YYYY-MM-DD.jsonl` (UTC days), one JSON object
+per line:
+
+```json
+{"ts":"2026-12-01T17:11:03.124602Z","charge_point_id":"CP-EXAMPLE-0001","from":"central_system","to":"charger","raw":"[2,\"42\",\"ChangeConfiguration\",{...}]"}
+```
+
+`to` is `proxy` for answers to the proxy's own Calls, which are consumed rather
+than forwarded. Files older than `trace.retention_days` (default 90) are
+deleted; an empty `trace.dir` turns the trace off. The writer has its own
+thread and a bounded queue, so a slow disk never delays forwarding; if it ever
+falls behind, the lost count is logged.
+
+```bash
+# What did the Central System send today?
+jq -c 'select(.from=="central_system")' /var/lib/ocpp-proxy/trace/ocpp-$(date -u +%F).jsonl
+```
+
+Central System Calls that configure or control the charger rather than
+operate a charge (`ChangeConfiguration`, `DataTransfer`, `Reset`,
+`UpdateFirmware`, `ChangeAvailability`, `ClearCache`, `SendLocalList`,
+`GetDiagnostics`, `UnlockConnector`) are also logged at `WARN` with their
+content, and the Home Assistant package raises a notification for each — to
+`HA_NOTIFY_SERVICE` in `deploy/local.env`.
+
+## Admin endpoint
+
+`POST http://127.0.0.1:8081/admin/chargers/{charge_point_id}/command`, loopback
+only (`admin_port`, `0` disables). It takes the MQTT command JSON, plus one
+command MQTT cannot send: `stop_orphan_transaction`, which closes at the
+Central System a transaction the charger has forgotten. With the charger
+connected, `meter_stop_wh` defaults to its last reported register; with it
+offline, the endpoint opens its own short connection and `meter_stop_wh` is
+required.
+
 ## Health Check
 
 `GET /health` returns JSON with HTTP 200 (healthy/degraded) or 503 (unhealthy):

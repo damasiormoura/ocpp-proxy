@@ -12,4 +12,5 @@ pub mod session;
 pub mod shutdown;
 pub mod snapshot_store;
 pub mod state;
+pub mod trace;
 pub mod upstream;

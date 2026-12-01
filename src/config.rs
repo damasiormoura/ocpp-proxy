@@ -108,6 +108,38 @@ pub struct ProxyConfig {
     /// default and only speaks OCPP itself when asked to.
     #[serde(default)]
     pub charging: ChargingConfig,
+    /// Full OCPP message trace (see `crate::trace`). Empty `dir` disables it.
+    #[serde(default)]
+    pub trace: TraceConfig,
+}
+
+/// Where and for how long the full message trace is kept.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TraceConfig {
+    /// Directory for the daily `ocpp-YYYY-MM-DD.jsonl` files. Defaults to a
+    /// subdirectory of the systemd `StateDirectory`; empty disables tracing.
+    #[serde(default = "default_trace_dir")]
+    pub dir: String,
+    /// Days of files to keep; `0` keeps everything.
+    #[serde(default = "default_trace_retention_days")]
+    pub retention_days: u32,
+}
+
+impl Default for TraceConfig {
+    fn default() -> Self {
+        Self {
+            dir: default_trace_dir(),
+            retention_days: default_trace_retention_days(),
+        }
+    }
+}
+
+fn default_trace_dir() -> String {
+    "/var/lib/ocpp-proxy/trace".to_string()
+}
+
+fn default_trace_retention_days() -> u32 {
+    90
 }
 
 /// Matches `StateDirectory=ocpp-proxy` in the systemd unit, which creates the
@@ -678,6 +710,7 @@ mod tests {
             },
             buffers: BufferConfig::default(),
             state_file: default_state_file(),
+            trace: TraceConfig::default(),
             charging: ChargingConfig::default(),
         }
     }
@@ -851,6 +884,7 @@ mod tests {
             logging: LogConfig::default(),
             buffers: BufferConfig::default(),
             state_file: default_state_file(),
+            trace: TraceConfig::default(),
             charging: ChargingConfig::default(),
         };
         let errors = config.validate();

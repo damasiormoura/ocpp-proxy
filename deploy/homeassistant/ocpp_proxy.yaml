@@ -446,3 +446,60 @@ template:
         icon: mdi:flash
         state: >-
           {{ 'on' if states('sensor.@CHARGE_POINT_SLUG@_charger_status') == 'Charging' else 'off' }}
+
+# ---------------------------------------------------------------------------
+# Alert: the Central System sent the charger a configuration or control
+# command. On 01/12/2026 the charger's Central System URL was changed — by whom
+# is unknown — and it silently stopped connecting through the proxy. The proxy
+# also logs these at WARN and keeps every frame in its trace
+# (/var/lib/ocpp-proxy/trace on the proxy LXC). Keep this list in step with
+# WATCHED_CENTRAL_SYSTEM_CALLS in src/session.rs.
+# ---------------------------------------------------------------------------
+automation:
+  - id: ocpp_proxy_central_system_control_command
+    alias: "EV charger: Mobi.e sent a configuration or control command"
+    mode: queued
+    triggers:
+      - trigger: mqtt
+        topic: "ocpp/@CHARGE_POINT_ID@/central_system/ChangeConfiguration"
+      - trigger: mqtt
+        topic: "ocpp/@CHARGE_POINT_ID@/central_system/DataTransfer"
+      - trigger: mqtt
+        topic: "ocpp/@CHARGE_POINT_ID@/central_system/Reset"
+      - trigger: mqtt
+        topic: "ocpp/@CHARGE_POINT_ID@/central_system/UpdateFirmware"
+      - trigger: mqtt
+        topic: "ocpp/@CHARGE_POINT_ID@/central_system/ChangeAvailability"
+      - trigger: mqtt
+        topic: "ocpp/@CHARGE_POINT_ID@/central_system/ClearCache"
+      - trigger: mqtt
+        topic: "ocpp/@CHARGE_POINT_ID@/central_system/SendLocalList"
+      - trigger: mqtt
+        topic: "ocpp/@CHARGE_POINT_ID@/central_system/GetDiagnostics"
+      - trigger: mqtt
+        topic: "ocpp/@CHARGE_POINT_ID@/central_system/UnlockConnector"
+    conditions:
+      # Only the Calls themselves: the charger never sends these actions, so
+      # a central_system/<action> topic carries the Central System's request.
+      - condition: template
+        value_template: "{{ trigger.payload_json.message_type == 'Call' }}"
+    actions:
+      - variables:
+          action_name: "{{ trigger.payload_json.payload[2] }}"
+          args: "{{ trigger.payload_json.payload[3] | tojson }}"
+          received: "{{ trigger.payload_json.timestamp }}"
+      - action: persistent_notification.create
+        data:
+          notification_id: "ocpp_proxy_cs_command_{{ trigger.payload_json.payload[1] }}"
+          title: "Carregador: comando do Mobi.e ({{ action_name }})"
+          message: >
+            O Mobi.e enviou {{ action_name }} ao carregador @CHARGE_POINT_ID@
+            em {{ received }}. Conteúdo: {{ args }}.
+            Registo completo em /var/lib/ocpp-proxy/trace no LXC do proxy.
+      - action: "@HA_NOTIFY_SERVICE@"
+        continue_on_error: true
+        data:
+          title: "Carregador: comando do Mobi.e ({{ action_name }})"
+          message: >
+            O Mobi.e enviou {{ action_name }} ao carregador em {{ received }}:
+            {{ args }}

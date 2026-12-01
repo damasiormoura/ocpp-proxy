@@ -49,6 +49,11 @@ export CHARGE_POINT_SLUG
 : "${WWAN_GATEWAY:?must be set in $ENV_FILE}"
 : "${WWAN_NETWORK:?must be set in $ENV_FILE}"
 : "${UPSTREAM_BIND_ADDRESS:=}"
+# Where Home Assistant sends the alert when Mobi.e sends the charger a
+# configuration or control command. A mobile app target such as
+# notify.mobile_app_<phone> reaches a phone; the default only shows it in the
+# Home Assistant UI.
+: "${HA_NOTIFY_SERVICE:=notify.persistent_notification}"
 
 TEMPLATES=(
   "deploy/lxc/guest/config.yaml"
@@ -65,6 +70,7 @@ PARAMS=(
   LISTEN_ADDRESS LISTEN_PORT HEALTH_PORT
   MQTT_HOST MQTT_PORT UPSTREAM_BIND_ADDRESS
   WWAN_ADDRESS WWAN_GATEWAY WWAN_NETWORK
+  HA_NOTIFY_SERVICE
 )
 
 rm -rf "$OUT_DIR"
